@@ -18,7 +18,7 @@ from . import almacen as alm
 from . import cobertura as cob
 from .auditoria import leer_sospechosas
 from .financieros import leer_financieros, moneda_canonica
-from .ratios import periodos_vigentes, ratios_de_periodo, seleccionar_ficha
+from .ratios import agregar_ltm, periodos_vigentes, ratios_de_periodo, seleccionar_ficha
 
 VERSION = 1
 N_HECHOS = 3
@@ -32,6 +32,7 @@ RATIOS = {
     "roe": ("Rentabilidad sobre patrimonio", "porcentaje", "resultado neto dividido patrimonio neto"),
     "cobertura_intereses": ("Cobertura de intereses", "veces", "resultado operativo dividido intereses"),
     "deuda_neta_ebitda": ("Deuda neta sobre EBITDA", "veces", "deuda financiera menos caja, dividida EBITDA"),
+    "deuda_neta_ebitda_ltm": ("Deuda neta sobre EBITDA de los últimos 12 meses", "veces", "deuda financiera menos caja al cierre del último balance, dividida el EBITDA de los 12 meses móviles (último anual más acumulado actual menos el acumulado del año anterior)"),
     "cobertura_deuda_cp": ("Caja sobre deuda financiera corriente", "veces", "caja dividida deuda financiera corriente"),
     "fcf_deuda": ("Flujo operativo menos inversiones sobre deuda financiera", "porcentaje", "flujo de efectivo operativo menos inversiones, dividido deuda financiera"),
 }
@@ -39,6 +40,7 @@ MOTIVOS = {
     "falta_cifra": "falta una cifra en el estado contable", "periodo_no_anual": "solo se calcula con períodos anuales", "cifra_sospechosa": "una cifra no pasó la auditoría contable",
     "patrimonio_negativo": "el patrimonio neto es negativo", "ebitda_negativo": "el EBITDA es negativo", "division_por_cero": "el denominador es cero",
     "sin_linea_intereses": "el estado contable no trae una línea de intereses", "periodos_distintos": "las cifras son de períodos distintos",
+    "periodo_no_acumulado": "el estado intermedio no es acumulado desde el inicio del ejercicio", "sin_anual_previo": "falta el último estado anual en la base", "sin_comparativo": "falta el mismo período del ejercicio anterior en la base",
 }
 CIFRAS = (("ventas", "Ventas"), ("resultado_neto", "Resultado neto"), ("activo_total", "Activo total"), ("pasivo_total", "Pasivo total"), ("patrimonio_neto", "Patrimonio neto"))
 CATEGORIAS = {
@@ -175,7 +177,7 @@ def construir(almacen, universo: list, ons: list, hoy: dt.date | None = None) ->
     perfiles, n_frases, sin_ec = {}, 0, 0
     for e in sorted(universo, key=lambda e: (e["empresa"], e["cuit"])):
         periodos = periodos_vigentes(leer_financieros(almacen, e["cuit"])["periodos"])
-        filas = [ratios_de_periodo(p, sospechosas.get(e["cuit"], {}).get(p["doc"], frozenset())) for p in periodos]
+        filas = agregar_ltm([ratios_de_periodo(p, sospechosas.get(e["cuit"], {}).get(p["doc"], frozenset())) for p in periodos])
         ficha = seleccionar_ficha(filas)
         mis_ons = por_cuit.get(e["cuit"], [])
         perfiles[e["cuit"]] = perfil(e, ficha, periodos, mis_ons, {o["ticker"]: condiciones[o["ticker"]] for o in mis_ons if o["ticker"] in condiciones},

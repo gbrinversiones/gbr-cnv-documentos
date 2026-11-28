@@ -180,6 +180,87 @@ def ratios_de_periodo(p: dict, sospechosas=frozenset()) -> dict:
     return fila
 
 
+# --- Deuda neta / EBITDA de 12 meses moviles (LTM) ----------------------------------------------------------------------------------------------
+# El ratio anual solo existe al cierre del ejercicio (a fin de 2025 en una empresa que ya publico el balance a septiembre de 2026 queda desactualizado).
+# Con un estado intermedio ACUMULADO (3, 6 o 9 meses) el EBITDA de 12 meses es: ultimo anual + acumulado actual - mismo acumulado del ejercicio anterior.
+# Son tres periodos que la propia empresa publico (ninguna cifra se estima ni se anualiza); la deuda y la caja son las del balance intermedio.
+LTM = "deuda_neta_ebitda_ltm"
+FORMULAS[LTM] = ("(deuda_financiera_corriente + deuda_financiera_no_corriente - caja_equivalentes) del ultimo balance / EBITDA de 12 meses moviles, con "
+                 "EBITDA LTM = EBITDA del ultimo anual + EBITDA del acumulado actual - EBITDA del mismo acumulado del ejercicio anterior; negativo = caja neta")
+DIAS_ENTRE_CIERRES = (60, 300)     # del ultimo cierre anual al balance intermedio
+TOLERANCIA_DIAS = 4                # mismo cierre del ejercicio anterior (28/29 de febrero, 30/31)
+
+
+def _fecha(s):
+    import datetime as dt
+    return dt.date.fromisoformat(s)
+
+
+def _ebitda_abs(f: dict):
+    """(EBITDA en unidades, None) o (None, motivo) de una fila: resultado operativo + |D&A|, en unidades (valor x escala)."""
+    i, esc = f.get("insumos") or {}, f.get("escala")
+    if esc not in (1, 1000, 1_000_000):
+        return None, "unidad_desconocida"
+    if "resultado_operativo" not in i or "depreciaciones_amortizaciones" not in i:
+        return None, "falta_cifra"
+    return (i["resultado_operativo"]["valor"] + abs(i["depreciaciones_amortizaciones"]["valor"])) * esc, None
+
+
+def ltm_de_fila(q: dict, filas: list) -> tuple:
+    """(valor | None, motivo | None, derivados) de la deuda neta/EBITDA LTM de la fila `q` (estado intermedio acumulado)."""
+    if q.get("tipo") not in ("trimestral", "semestral") or not q.get("acumulado"):
+        return None, "periodo_no_acumulado", {}
+    misma = [f for f in filas if f.get("balance") == q.get("balance") and moneda_canonica(f.get("moneda")) == moneda_canonica(q.get("moneda")) and f is not q]
+    fin_q = _fecha(q["periodo"])
+    anuales = [f for f in misma if f.get("tipo") == "anual" and f.get("acumulado") and DIAS_ENTRE_CIERRES[0] <= (fin_q - _fecha(f["periodo"])).days <= DIAS_ENTRE_CIERRES[1]]
+    if not anuales:
+        return None, "sin_anual_previo", {}
+    anual = max(anuales, key=lambda f: f["periodo"])
+    try:
+        previo_fin = fin_q.replace(year=fin_q.year - 1)
+    except ValueError:
+        previo_fin = fin_q.replace(year=fin_q.year - 1, day=28)
+    previos = [f for f in misma if f.get("tipo") == q["tipo"] and f.get("acumulado") and abs((_fecha(f["periodo"]) - previo_fin).days) <= TOLERANCIA_DIAS]
+    if not previos:
+        return None, "sin_comparativo", {}
+    previo = max(previos, key=lambda f: f["periodo"])
+    partes = {}
+    for nombre, f in (("anual", anual), ("actual", q), ("previo", previo)):
+        v, m = _ebitda_abs(f)
+        if v is None:
+            return None, f"{m}_{nombre}", {}
+        partes[nombre] = v
+    ebitda = partes["anual"] + partes["actual"] - partes["previo"]
+    i, esc = q["insumos"], q["escala"]
+    faltan = [c for c in ("deuda_financiera_corriente", "deuda_financiera_no_corriente", "caja_equivalentes") if c not in i]
+    if faltan:
+        return None, "falta_cifra:" + ",".join(faltan), {}
+    if any(i[c]["valor"] < 0 for c in ("deuda_financiera_corriente", "deuda_financiera_no_corriente", "caja_equivalentes")):
+        return None, "cifra_negativa", {}
+    if ebitda == 0:
+        return None, "division_por_cero", {}
+    if ebitda < 0:
+        return None, "ebitda_negativo", {}
+    deuda_neta = (i["deuda_financiera_corriente"]["valor"] + i["deuda_financiera_no_corriente"]["valor"] - i["caja_equivalentes"]["valor"]) * esc
+    return round(deuda_neta / ebitda, 6), None, {"ebitda_ltm": ebitda, "ebitda_ltm_partes": {**partes, "docs": {"anual": anual["doc"], "actual": q["doc"], "previo": previo["doc"]}, "cierres": {"anual": anual["periodo"], "previo": previo["periodo"]}}}
+
+
+def agregar_ltm(filas: list) -> list:
+    """Suma `deuda_neta_ebitda_ltm` a las filas (no cambia los ratios existentes). En una fila anual es el mismo ratio anual (sus 12 meses son el ejercicio)."""
+    for f in filas:
+        if f.get("tipo") == "anual" and f.get("acumulado"):
+            valor, motivo, deriv = f["ratios"].get("deuda_neta_ebitda"), (f["motivos"] or {}).get("deuda_neta_ebitda"), {}
+        else:
+            valor, motivo, deriv = ltm_de_fila(f, filas)
+        f["ratios"][LTM] = valor
+        f["derivados"].update(deriv)
+        if valor is None:
+            f["motivos"][LTM] = motivo
+        else:
+            f["ratios_calculados"] = f.get("ratios_calculados", 0) + 1
+    return filas
+
+
 def periodos_vigentes(periodos: list) -> list:
     """Un periodo por (cierre, tipo, acumulado, balance, moneda): si dos documentos traen el mismo, queda el mas nuevo (igual que el indice de financieros).
     El consolidado en dolares y el consolidado en pesos del mismo cierre son dos filas (antes la mas vieja se perdia)."""
@@ -215,12 +296,12 @@ def construir(almacen, empresas: list) -> dict:
     from .auditoria import leer_sospechosas
 
     auditadas = leer_sospechosas(almacen)
-    emisores, stats = {}, {"emisores": 0, "periodos": 0, "calculados": {n: 0 for n in ENTRADAS}, "motivos": {}}
+    emisores, stats = {}, {"emisores": 0, "periodos": 0, "calculados": {n: 0 for n in (*ENTRADAS, LTM)}, "motivos": {}}
     for e in empresas:
         periodos = periodos_vigentes(leer_financieros(almacen, e["cuit"])["periodos"])
         if not periodos:
             continue
-        filas = [ratios_de_periodo(p, auditadas.get(e["cuit"], {}).get(p["doc"], frozenset())) for p in periodos]
+        filas = agregar_ltm([ratios_de_periodo(p, auditadas.get(e["cuit"], {}).get(p["doc"], frozenset())) for p in periodos])
         ficha = seleccionar_ficha(filas)
         emisores[e["cuit"]] = {"empresa": e["empresa"], "periodos": filas, "ficha": ficha}
         stats["emisores"] += 1

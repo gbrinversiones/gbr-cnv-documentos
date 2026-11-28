@@ -180,7 +180,7 @@ def test_indice_por_emisor_con_trazabilidad_orden_y_dedupe(tmp_path):
     guardar(a, [], cuit="30222222223")
     stats = rat.construir(a, [EMP, {"empresa": "SIN DATOS", "cuit": "30222222223"}, {"empresa": "NO EXISTE", "cuit": "30333333334"}])
     salida = json.loads(gzip.decompress(a.leer("cnv/indice/ratios.json.gz")))
-    assert salida["version"] == 1 and set(salida["formulas"]) == set(rat.ENTRADAS) and list(salida["emisores"]) == [EMP["cuit"]]
+    assert salida["version"] == 1 and set(salida["formulas"]) == {*rat.ENTRADAS, rat.LTM} and list(salida["emisores"]) == [EMP["cuit"]]
     filas = salida["emisores"][EMP["cuit"]]["periodos"]
     assert [(f["periodo"], f["balance"], f["doc"]) for f in filas] == [("2025-12-31", "individual", "13"), ("2025-12-31", "consolidado", "12"), ("2024-12-31", "consolidado", "11")]
     assert filas[1]["ratios"]["margen_neto"] == 0.14 and filas[1]["insumos"]["ventas"] == {"valor": 10_000, "pagina": 3}
@@ -191,7 +191,7 @@ def test_estadisticas_cuentan_los_motivos_sin_el_detalle(tmp_path):
     a = alm.AlmacenLocal(str(tmp_path))
     guardar(a, [periodo(doc="10", **{k: v for k, v in COMPLETO.items() if k != "ventas"}), periodo(doc="11", tipo="semestral", periodo_="2025-06-30", **COMPLETO)])
     s = rat.construir(a, [EMP])
-    assert s["motivos"] == {"falta_cifra": 1, "periodo_no_anual": 4} and s["calculados"]["liquidez_corriente"] == 2
+    assert s["motivos"] == {"falta_cifra": 1, "periodo_no_anual": 4, "sin_anual_previo": 1} and s["calculados"]["liquidez_corriente"] == 2
 
 
 def test_idempotente_mismos_bytes(tmp_path):
@@ -214,7 +214,7 @@ def test_de_punta_a_punta_desde_un_balance_de_texto(tmp_path):
     assert f["doc"] == "7" and f["tipo"] == "semestral"
     assert f["ratios"]["liquidez_corriente"] == round(9_876_543 / 8_400_000, 6) and f["ratios"]["endeudamiento"] == 1.5 and f["ratios"]["margen_neto"] == round(1_250_000 / 18_400_250, 6)
     assert f["ratios"]["cobertura_intereses"] == round(3_300_250 / 1_100_000, 6)
-    assert f["motivos"] == {"deuda_ebitda": "periodo_no_anual", "roe": "periodo_no_anual", "deuda_neta_ebitda": "periodo_no_anual", "fcf_deuda": "periodo_no_anual"}      # semestral: no se anualiza
+    assert f["motivos"] == {"deuda_ebitda": "periodo_no_anual", "roe": "periodo_no_anual", "deuda_neta_ebitda": "periodo_no_anual", "fcf_deuda": "periodo_no_anual", "deuda_neta_ebitda_ltm": "sin_anual_previo"}      # semestral: no se anualiza
 
 
 def test_cli_ratios(tmp_path, monkeypatch, capsys):
@@ -381,3 +381,38 @@ def test_el_indice_de_financieros_conserva_las_dos_monedas_del_mismo_cierre(tmp_
     a = alm.AlmacenLocal(str(tmp_path))
     guardar(a, [periodo(doc="1", moneda="dolares", **COMPLETO), periodo(doc="2", moneda="pesos", **COMPLETO), periodo(doc="3", moneda="ARS", **COMPLETO)])
     assert fin.construir_indice_financieros(a, [EMP]) == 2
+
+
+# --- Deuda neta / EBITDA LTM (12 meses moviles) ---------------------------------------------------------------------
+
+def test_ltm_ultimo_anual_mas_acumulado_menos_acumulado_del_ejercicio_anterior():
+    anual = periodo(doc="1", periodo_="2025-12-31", tipo="anual", **COMPLETO)                                    # EBITDA anual 4.000
+    nueve_25 = periodo(doc="2", periodo_="2025-09-30", tipo="trimestral", **{**COMPLETO, "resultado_operativo": 2_000, "depreciaciones_amortizaciones": 700})   # 2.700
+    nueve_26 = periodo(doc="3", periodo_="2026-09-30", tipo="trimestral", **{**COMPLETO, "resultado_operativo": 3_500, "depreciaciones_amortizaciones": 900,
+                                                                            "deuda_financiera_corriente": 1_000, "deuda_financiera_no_corriente": 5_000, "caja_equivalentes": 2_000})  # 4.400; deuda neta 4.000
+    filas = rat.agregar_ltm([rat.ratios_de_periodo(p) for p in (anual, nueve_25, nueve_26)])
+    q = next(f for f in filas if f["doc"] == "3")
+    # EBITDA LTM = 4.000 + 4.400 - 2.700 = 5.700 (miles) -> 4.000 / 5.700
+    assert q["ratios"]["deuda_neta_ebitda_ltm"] == round(4000 / 5700, 6) and q["derivados"]["ebitda_ltm"] == 5_700_000
+    assert q["ratios"]["deuda_neta_ebitda"] is None and q["motivos"]["deuda_neta_ebitda"] == "periodo_no_anual"   # el ratio anual de siempre no cambia
+    a = next(f for f in filas if f["doc"] == "1")
+    assert a["ratios"]["deuda_neta_ebitda_ltm"] == a["ratios"]["deuda_neta_ebitda"] == 2.5
+
+
+def test_ltm_sin_comparativo_o_sin_anual_queda_null_con_motivo():
+    anual = periodo(doc="1", periodo_="2025-12-31", tipo="anual", **COMPLETO)
+    q = periodo(doc="3", periodo_="2026-09-30", tipo="trimestral", **COMPLETO)
+    filas = rat.agregar_ltm([rat.ratios_de_periodo(p) for p in (anual, q)])
+    assert next(f for f in filas if f["doc"] == "3")["motivos"]["deuda_neta_ebitda_ltm"] == "sin_comparativo"
+    filas = rat.agregar_ltm([rat.ratios_de_periodo(q)])
+    assert filas[0]["ratios"]["deuda_neta_ebitda_ltm"] is None and filas[0]["motivos"]["deuda_neta_ebitda_ltm"] == "sin_anual_previo"
+    # no se mezclan balances: el comparativo individual no sirve para un consolidado
+    previo = periodo(doc="2", periodo_="2025-09-30", tipo="trimestral", balance="individual", **COMPLETO)
+    filas = rat.agregar_ltm([rat.ratios_de_periodo(p) for p in (anual, previo, q)])
+    assert next(f for f in filas if f["doc"] == "3")["motivos"]["deuda_neta_ebitda_ltm"] == "sin_comparativo"
+
+
+def test_ltm_no_aplica_a_un_trimestre_no_acumulado():
+    q = periodo(doc="3", periodo_="2026-09-30", tipo="trimestral", acumulado=False, **COMPLETO)
+    f = rat.agregar_ltm([rat.ratios_de_periodo(q)])[0]
+    assert f["motivos"]["deuda_neta_ebitda_ltm"] == "periodo_no_acumulado"
